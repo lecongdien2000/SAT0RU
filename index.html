@@ -57,8 +57,26 @@
             pointer-events: none; z-index: 5;
             background-image: url("data:image/svg+xml,%3Csvg viewBox='0 0 200 200' xmlns='http://www.w3.org/2000/svg'%3E%3Cfilter id='noiseFilter'%3E%3CfeTurbulence type='fractalNoise' baseFrequency='0.65' numOctaves='3' stitchTiles='stitch'/%3E%3C/filter%3E%3Crect width='100%25' height='100%25' filter='url(%23noiseFilter)' opacity='0.08'/%3E%3C/svg%3E");
         }
+
+        /* Cam mode (?cam): full-screen webcam with effects composited on top, for OBS Virtual Camera */
+        body.cam-mode { cursor: none; }
+        body.cam-mode #grain, body.cam-mode h1, body.cam-mode #output_canvas { display: none; }
+        body.cam-mode #ui { top: 4%; }
+        body.cam-mode #video-container {
+            inset: 0; left: 0; bottom: 0; width: 100vw; height: 100vh; max-width: none;
+            transform: scaleX(-1); border: none; border-radius: 0; box-shadow: none; z-index: 0;
+        }
+        body.cam-mode video { opacity: 1; }
+        /* Layers: video 0, person/stage 1, face 2, particles 3 (screen-blended in cam mode), flashes 4 */
+        html, body { height: 100%; }
+        body.cam-mode #fx-canvas { mix-blend-mode: screen; }
+        #fx-canvas { position: fixed; top: 0; left: 0; z-index: 3; pointer-events: none; }
+        #clone-canvas, #face-canvas, #flash-canvas { position: fixed; top: 0; left: 0; width: 100vw; height: 100vh; pointer-events: none; }
+        #clone-canvas { z-index: 1; }
+        #face-canvas { z-index: 2; }
+        #flash-canvas { z-index: 4; }
     </style>
-    
+
     <script type="importmap">
         {
             "imports": {
@@ -68,7 +86,6 @@
         }
     </script>
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
-    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
     <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
 </head>
 <body>
@@ -91,6 +108,9 @@
     import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
     import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
 
+    const CAM_MODE = new URLSearchParams(location.search).has('cam');
+    if (CAM_MODE) document.body.classList.add('cam-mode');
+
     // --- Scene & Rendering ---
     const scene = new THREE.Scene();
     const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
@@ -99,6 +119,7 @@
     const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
     renderer.setSize(window.innerWidth, window.innerHeight);
     renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+    renderer.domElement.id = 'fx-canvas';
     document.body.appendChild(renderer.domElement);
 
     const composer = new EffectComposer(renderer);
@@ -168,53 +189,362 @@
         } else return { x: 0, y: 0, z: 0, r: 0, g: 0, b: 0, s: 0 };
     }
 
-    // Hand Tracking
+    function getRasengan(i) {
+        if (i < COUNT * 0.12) {
+            // Blinding white-blue core
+            const r = Math.pow(Math.random(), 2) * 6;
+            const theta = Math.random() * Math.PI * 2; const phi = Math.acos(2 * Math.random() - 1);
+            return { x: r * Math.sin(phi) * Math.cos(theta), y: r * Math.sin(phi) * Math.sin(theta), z: r * Math.cos(phi), r: 1.2, g: 1.5, b: 2.5, s: 2.5 };
+        } else if (i < COUNT * 0.7) {
+            // Many tilted orbital rings forming the spinning sphere
+            const k = i % 24;
+            const tiltX = k * 2.399; const tiltY = k * 1.13;
+            const a = Math.random() * Math.PI * 2; const rad = 13 + Math.random() * 2.5;
+            let x = rad * Math.cos(a), y = rad * Math.sin(a), z = 0;
+            let y2 = y * Math.cos(tiltX) - z * Math.sin(tiltX); let z2 = y * Math.sin(tiltX) + z * Math.cos(tiltX);
+            let x3 = x * Math.cos(tiltY) + z2 * Math.sin(tiltY); let z3 = -x * Math.sin(tiltY) + z2 * Math.cos(tiltY);
+            return { x: x3, y: y2, z: z3, r: 0.2, g: 0.6, b: 1.2, s: 1.2 };
+        } else {
+            // Outer wind spiral
+            const t = Math.random(); const angle = t * 25 + (i % 4) * (Math.PI / 2);
+            const rad = 16 + t * 16;
+            return { x: rad * Math.cos(angle), y: (Math.random() - 0.5) * 4 * (1 - t), z: rad * Math.sin(angle), r: 0.1, g: 0.35, b: 0.9, s: 0.6 };
+        }
+    }
+
+    // =====================================================================================
+    // Hand / face tracking + person segmentation (MediaPipe Tasks: one runtime for all three;
+    // the legacy hands.js and Tasks clash over a global and can't share a page).
+    // =====================================================================================
+    const PARAMS = new URLSearchParams(location.search);
+    const DEBUG = PARAMS.has('debug');
+    const FACE_ON = !PARAMS.has('noface');  // ?noface turns off face effects to save CPU
+
     let currentTech = 'neutral';
     let shakeIntensity = 0;
+    let eventShake = 0;  // one-off screen shake from impacts (Black Flash, explosions)
     const videoElement = document.querySelector('.input_video');
+    const videoContainer = document.getElementById('video-container');
     const canvasElement = document.getElementById('output_canvas');
     const canvasCtx = canvasElement.getContext('2d');
+    const nameEl = document.getElementById('technique-name');
     let glowColor = '#00ffff';
 
-    const hands = new Hands({locateFile: (file) => `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`});
-    hands.setOptions({ maxNumHands: 2, modelComplexity: 1, minDetectionConfidence: 0.7 });
+    const TASKS_VISION = 'https://cdn.jsdelivr.net/npm/@mediapipe/tasks-vision@0.10.14';
+    const HAND_MODEL = 'https://storage.googleapis.com/mediapipe-models/hand_landmarker/hand_landmarker/float16/1/hand_landmarker.task';
+    const FACE_MODEL = 'https://storage.googleapis.com/mediapipe-models/face_landmarker/face_landmarker/float16/1/face_landmarker.task';
+    const SEG_MODEL = 'https://storage.googleapis.com/mediapipe-models/image_segmenter/selfie_segmenter/float16/latest/selfie_segmenter.tflite';
+    const HAND_CONNECTIONS = [[0,1],[1,2],[2,3],[3,4],[0,5],[5,6],[6,7],[7,8],[5,9],[9,10],[10,11],[11,12],
+        [9,13],[13,14],[14,15],[15,16],[13,17],[0,17],[17,18],[18,19],[19,20]];
 
-    hands.onResults((results) => {
-        canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
-        let detected = 'neutral';
+    let visionLoading = null;
+    const loadVision = () => visionLoading || (visionLoading = (async () => {
+        const vision = await import(`${TASKS_VISION}/vision_bundle.mjs`);
+        const fileset = await vision.FilesetResolver.forVisionTasks(`${TASKS_VISION}/wasm`);
+        return { vision, fileset };
+    })());
+    // Try the GPU first, fall back to CPU.
+    async function createTask(TaskClass, fileset, modelAssetPath, options) {
+        try { return await TaskClass.createFromOptions(fileset, { baseOptions: { modelAssetPath, delegate: 'GPU' }, ...options }); }
+        catch (e) { return await TaskClass.createFromOptions(fileset, { baseOptions: { modelAssetPath, delegate: 'CPU' }, ...options }); }
+    }
+    let handLandmarker = null, faceLandmarker = null, segmenter = null, segLoading = null;
+    loadVision().then(async ({ vision, fileset }) => {
+        handLandmarker = await createTask(vision.HandLandmarker, fileset, HAND_MODEL, {
+            runningMode: 'VIDEO', numHands: 2,
+            minHandDetectionConfidence: 0.7, minHandPresenceConfidence: 0.5, minTrackingConfidence: 0.5,
+        });
+        if (FACE_ON) faceLandmarker = await createTask(vision.FaceLandmarker, fileset, FACE_MODEL, {
+            runningMode: 'VIDEO', numFaces: 1, outputFaceBlendshapes: true,
+        });
+    }).catch((e) => console.error('Tracking failed to load', e));
 
-        if (results.multiHandLandmarks) {
-            results.multiHandLandmarks.forEach((lm) => {
-                drawConnectors(canvasCtx, lm, HAND_CONNECTIONS, {color: glowColor, lineWidth: 5});
-                drawLandmarks(canvasCtx, lm, {color: '#fff', lineWidth: 1, radius: 2});
-
-                const isUp = (t, p) => lm[t].y < lm[p].y;
-                const pinch = Math.hypot(lm[8].x - lm[4].x, lm[8].y - lm[4].y);
-                
-                if (pinch < 0.04) detected = 'purple';
-                else if (isUp(8,6) && isUp(12,10) && isUp(16,14) && isUp(20,18)) detected = 'shrine';
-                else if (isUp(8,6) && isUp(12,10) && !isUp(16,14)) detected = 'void';
-                else if (isUp(8,6) && !isUp(12,10)) detected = 'red';
+    function loadSegmenter() {
+        if (segLoading) return segLoading;
+        segLoading = (async () => {
+            const { vision, fileset } = await loadVision();
+            segmenter = await createTask(vision.ImageSegmenter, fileset, SEG_MODEL, {
+                runningMode: 'VIDEO', outputConfidenceMasks: true, outputCategoryMask: false,
             });
-        }
-        updateState(detected);
+        })().catch((e) => console.error('Segmenter failed to load', e));
+        return segLoading;
+    }
+    setTimeout(loadSegmenter, 2000);  // also learns the empty background for Kamui / Substitution
+
+    // =====================================================================================
+    // Tunables
+    // =====================================================================================
+    const SHRINE_DISTANCE = 1.3;      // max palm-centre gap, in hand sizes, for clasped hands
+    const STABLE_FRAMES = 4;          // a sign must hold this many frames before it switches
+    const HOLD_MS = { shrine: 400, purple: 600 };  // keep these through brief tracking flicker
+    const FUSE_DISTANCE = 0.8;        // index tips this close (hand sizes) fuse Blue + Red into Purple
+    const FUSE_KEEP_DISTANCE = 2.0;   // ...and stay fused until they part this far
+    const CHARGE_MS = 3000;           // holding a hand-held technique this long = full charge
+    const CHARGE_GROW = 0.7;          // full charge makes the effect this much bigger
+    const RELEASE_CHARGE = 0.45;      // dropping a technique charged past this makes it explode
+    const THROW_SPEED = 1.6;          // Rasengan throw: hand speed in screen heights per second
+    const PUSH_GROWTH = 1.3;          // Purple fires when the hand grows this much in 0.3 s (pushed at camera)
+    const BLACK_FLASH_GROWTH = 1.4;   // Black Flash: fist grows this much in 0.25 s (punch at camera)
+    const ACTION_STABLE_FRAMES = 8;   // Kamui / Substitution sign hold
+    const FIRE_SEALS = ['red', 'void', 'rasengan'];  // ☝️ → ✌️ → ✊ = Fire Release
+    const FIRE_SEAL_WINDOW_MS = 2500;
+    const FIRE_MS = 2500;
+    const KAMUI_MS = 900;
+    const SUBST_MS = 3000;
+    const CLONE_DURATION_MS = 8000;
+    const CLONE_STABLE_FRAMES = 6;
+    const CLONE_SLOTS = [             // dx: offset in frame widths, s: scale, delay: frames behind you
+        { dx:  0.30, s: 0.88, delay: 4 },
+        { dx: -0.30, s: 0.88, delay: 8 },
+        { dx:  0.52, s: 0.74, delay: 12 },
+        { dx: -0.52, s: 0.74, delay: 16 },
+    ];
+    const SEG_W = 640;                // segmentation resolution (width)
+    const BUFFER_FRAMES = 20;
+
+    const TECH_NAMES = {
+        neutral: 'Neutral State', shrine: 'Domain Expansion: Malevolent Shrine', purple: 'Secret Technique: Hollow Purple',
+        void: 'Domain Expansion: Infinite Void', rasengan: 'Rasengan', red: 'Reverse Cursed Technique: Red',
+        duo: 'Cursed Technique Lapse: Blue  ×  Reversal: Red',
+    };
+    const TECH_GLOW = { neutral: '#00ffff', shrine: '#ff0000', purple: '#bb00ff', void: '#00ffff', rasengan: '#3399ff', red: '#ff3333', duo: '#bb00ff' };
+    const TECH_BLOOM = { neutral: 1.0, shrine: 2.5, purple: 4.0, void: 2.0, rasengan: 3.0, red: 2.5, duo: 2.5 };
+    const TECH_BURST = { rasengan: [0.4, 0.8, 2.0], red: [2.0, 0.25, 0.2], purple: [1.4, 0.8, 2.2] };
+
+    // =====================================================================================
+    // Debug overlay
+    // =====================================================================================
+    let debugEl = null;
+    if (DEBUG) {
+        debugEl = document.createElement('pre');
+        debugEl.style.cssText = 'position:fixed;top:8px;left:8px;z-index:50;margin:0;padding:8px;color:#0f0;background:rgba(0,0,0,.7);font:13px monospace;pointer-events:none;';
+        document.body.appendChild(debugEl);
+    }
+
+    let nameTimer = null;
+    function showName(text, ms = 1500) {
+        nameEl.innerText = text;
+        clearTimeout(nameTimer);
+        nameTimer = setTimeout(() => { nameEl.innerText = TECH_NAMES[currentTech]; }, ms);
+    }
+
+    // =====================================================================================
+    // Screen <-> video <-> 3D mapping (video is mirrored and object-fit: cover)
+    // =====================================================================================
+    function videoRect() {
+        const W = window.innerWidth, H = window.innerHeight;
+        const vw = videoElement.videoWidth || 640, vh = videoElement.videoHeight || 480;
+        const cover = Math.max(W / vw, H / vh);
+        const dw = vw * cover, dh = vh * cover;
+        return { W, H, dw, dh, ox: (W - dw) / 2, oy: (H - dh) / 2 };
+    }
+    // Normalised video point -> screen pixels (mirrored)
+    function toScreen(p) {
+        const r = videoRect();
+        return { x: r.W - (r.ox + p.x * r.dw), y: r.oy + p.y * r.dh };
+    }
+    function screenToWorld(sx, sy) {
+        const H = window.innerHeight, W = window.innerWidth;
+        const unitsPerPx = 2 * camera.position.z * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2)) / H;
+        return { x: (sx - W / 2) * unitsPerPx, y: (H / 2 - sy) * unitsPerPx, unitsPerPx };
+    }
+    function handToWorld(lm, point) {
+        const r = videoRect(), s = toScreen(point), w = screenToWorld(s.x, s.y);
+        const handPx = Math.hypot((lm[0].x - lm[9].x) * r.dw, (lm[0].y - lm[9].y) * r.dh);
+        return { x: w.x, y: w.y, handSize: handPx * w.unitsPerPx };
+    }
+    const visibleHeight = () => 2 * camera.position.z * Math.tan(THREE.MathUtils.degToRad(camera.fov / 2));
+
+    // =====================================================================================
+    // Gesture classification (orientation independent, scaled to hand size)
+    // =====================================================================================
+    // Landmarks are normalised separately on x and y, so correct x for the frame's aspect,
+    // and include depth so fingers pointing at the camera don't look curled.
+    const dist = (a, b) => {
+        const aspect = (videoElement.videoWidth / videoElement.videoHeight) || 4 / 3;
+        return Math.hypot((a.x - b.x) * aspect, a.y - b.y, ((a.z || 0) - (b.z || 0)) * aspect);
+    };
+    const handSize = (lm) => dist(lm[0], lm[9]);  // wrist -> middle knuckle
+    const avgPoint = (lm, ids) => ({
+        x: ids.reduce((s, i) => s + lm[i].x, 0) / ids.length,
+        y: ids.reduce((s, i) => s + lm[i].y, 0) / ids.length,
     });
 
-    function updateState(tech) {
-        if(currentTech === tech) return;
-        currentTech = tech;
-        const nameEl = document.getElementById('technique-name');
-        shakeIntensity = tech !== 'neutral' ? 0.4 : 0;
+    // Priority when two hands show different signs: a deliberate sign beats a resting fist.
+    const PRIORITY = { neutral: 0, rasengan: 1, red: 2, void: 2, purple: 2 };
+    const ACTION_SIGNS = new Set(['kamui', 'subst']);  // one-shot actions, not particle techniques
 
-        if(tech === 'shrine') { glowColor = '#ff0000'; nameEl.innerText = "Domain Expansion: Malevolent Shrine"; bloomPass.strength = 2.5; }
-        else if(tech === 'purple') { glowColor = '#bb00ff'; nameEl.innerText = "Secret Technique: Hollow Purple"; bloomPass.strength = 4.0; }
-        else if(tech === 'void') { glowColor = '#00ffff'; nameEl.innerText = "Domain Expansion: Infinite Void"; bloomPass.strength = 2.0; }
-        else if(tech === 'red') { glowColor = '#ff3333'; nameEl.innerText = "Reverse Cursed Technique: Red"; bloomPass.strength = 2.5; }
-        else { glowColor = '#00ffff'; nameEl.innerText = "Neutral State"; bloomPass.strength = 1.0; }
+    function classifyHand(lm, info) {
+        // A finger is extended when its tip is clearly farther from the wrist than its middle joint,
+        // curled when the tip is closer. Anything in between counts as neither.
+        const ratio = (tip, pip) => dist(lm[tip], lm[0]) / dist(lm[pip], lm[0]);
+        const ext = (tip, pip) => ratio(tip, pip) > 1.15;
+        const curl = (tip, pip) => ratio(tip, pip) < 0.95;
+        const pinch = dist(lm[4], lm[8]) / handSize(lm);
+        // Fist: every fingertip folded back next to its own knuckle.
+        const tucked = (tip, mcp) => dist(lm[tip], lm[mcp]) / handSize(lm) < 0.6;
+        const fist = curl(8,6) && curl(12,10) && curl(16,14) && curl(20,18)
+            && tucked(8,5) && tucked(12,9) && tucked(16,13) && tucked(20,17);
+
+        if (info) info.push([[8,6],[12,10],[16,14],[20,18]].map(([t,p]) => ratio(t,p).toFixed(2)).join(' ')
+            + '  pinch ' + pinch.toFixed(2) + (fist ? '  FIST' : ''));
+
+        if (fist) return 'rasengan';
+        if (pinch < 0.3 && ext(12,10) && ext(16,14) && ext(20,18)) return 'purple';
+        if (ext(8,6) && ext(12,10) && curl(16,14) && curl(20,18)) return 'void';
+        if (ext(8,6) && curl(12,10) && curl(16,14) && curl(20,18)) return 'red';
+        if (ext(8,6) && curl(12,10) && curl(16,14) && ext(20,18)) return 'kamui';   // 🤘
+        if (curl(8,6) && curl(12,10) && curl(16,14) && ext(20,18)) return 'subst';  // pinky only
+        return 'neutral';
+    }
+
+    // Number of raised fingers (index..pinky), or -1 when any finger is half bent.
+    function countFingers(lm) {
+        let n = 0;
+        for (const [tip, pip] of [[8,6],[12,10],[16,14],[20,18]]) {
+            const r = dist(lm[tip], lm[0]) / dist(lm[pip], lm[0]);
+            if (r > 1.15) n++;
+            else if (r >= 0.95) return -1;
+        }
+        return n;
+    }
+
+    function isClasped(a, b) {
+        const size = (handSize(a) + handSize(b)) / 2;
+        // Ignore MediaPipe detecting the same hand twice: the copies sit on top of each other.
+        let overlap = 0;
+        for (let i = 0; i < 21; i++) overlap += dist(a[i], b[i]);
+        if (overlap / 21 < size * 0.5) return false;
+        return dist(a[9], b[9]) < size * SHRINE_DISTANCE;
+    }
+
+    // =====================================================================================
+    // Per-frame hand logic
+    // =====================================================================================
+    let candidate = 'neutral', candidateFrames = 0;
+    let anchorHand = null;    // landmarks the current hand-held technique follows
+    let duoHands = null;      // [screen-left hand (Blue), screen-right hand (Red)]
+    let lastDuoHands = null;
+    const lastSeen = {};
+    let chargeStart = 0, baseBloom = 1.0;
+    let projectile = null, lockUntil = 0;
+    const moveHist = [], pushHist = [], fistHist = [];
+    let lastBlackFlash = 0;
+    const sealSeq = [];
+    let fireUntil = 0;
+    let debugForce = null;  // debug keys v / h / r: force a technique
+
+    function onHandResults(lms, now) {
+        canvasCtx.clearRect(0, 0, canvasElement.width, canvasElement.height);
+        let detected = 'neutral';
+        const info = DEBUG ? [] : null;
+        const techHands = {}, perHand = [];
+        let actionSign = null, fistHand = null;
+
+        lms.forEach((lm, i) => {
+            drawConnectors(canvasCtx, lm, HAND_CONNECTIONS, {color: glowColor, lineWidth: 5});
+            drawLandmarks(canvasCtx, lm, {color: '#fff', lineWidth: 1, radius: 2});
+            const tech = classifyHand(lm, info);
+            perHand.push(tech);
+            if (info) info[info.length - 1] = `hand ${i + 1}: ${tech.padEnd(8)} ratios ${info[info.length - 1]}`;
+            if (tech === 'rasengan' && (!fistHand || handSize(lm) > handSize(fistHand))) fistHand = lm;
+            if (ACTION_SIGNS.has(tech)) { actionSign = tech; return; }
+            techHands[tech] = lm;
+            if (PRIORITY[tech] > PRIORITY[detected]) detected = tech;
+        });
+
+        // Shadow clones: one fist + the other hand showing 1-4 fingers = that many clones.
+        let cloneSign = 0;
+        if (lms.length === 2) {
+            for (const [a, b] of [[0, 1], [1, 0]]) {
+                if (perHand[a] === 'rasengan' && countFingers(lms[b]) >= 1) { cloneSign = countFingers(lms[b]); break; }
+            }
+        }
+        onCloneSign(cloneSign);
+
+        // Two index fingers: Blue (screen-left) + Red (screen-right). Touch the tips to fuse into Purple.
+        duoHands = null;
+        if (!cloneSign && lms.length === 2 && perHand[0] === 'red' && perHand[1] === 'red') {
+            const [a, b] = lms;
+            const gap = dist(a[8], b[8]) / ((handSize(a) + handSize(b)) / 2);
+            if (gap < FUSE_DISTANCE || (currentTech === 'purple' && gap < FUSE_KEEP_DISTANCE)) {
+                const mid = { x: (a[8].x + b[8].x) / 2, y: (a[8].y + b[8].y) / 2, z: 0 };
+                const fused = a.slice(); fused[4] = mid; fused[8] = mid;  // purple anchors between thumb & index
+                techHands.purple = fused;
+                detected = 'purple';
+            } else {
+                detected = 'duo';
+                duoHands = a[8].x > b[8].x ? [a, b] : [b, a];  // larger raw x = further left on the mirrored screen
+            }
+        }
+        if (cloneSign) detected = 'neutral';
+        else if (detected !== 'purple' && detected !== 'duo' && lms.length === 2 && isClasped(lms[0], lms[1])) detected = 'shrine';
+
+        if (detected !== 'neutral') lastSeen[detected] = now;
+        if (detected !== currentTech && HOLD_MS[currentTech] && now - (lastSeen[currentTech] || 0) < HOLD_MS[currentTech]) detected = currentTech;
+
+        if (debugForce) detected = debugForce;
+        onActionSign(actionSign, now);
+        checkBlackFlash(fistHand, now);
+
+        if (projectile || now < lockUntil) {
+            candidate = 'neutral'; candidateFrames = 0;
+        } else {
+            if (detected === candidate) candidateFrames++;
+            else { candidate = detected; candidateFrames = 1; }
+            if (candidateFrames === STABLE_FRAMES) recordSeal(candidate, now);
+            if (candidateFrames >= STABLE_FRAMES) updateState(candidate);
+            if (techHands[currentTech]) anchorHand = techHands[currentTech];
+            if (duoHands) lastDuoHands = duoHands;
+            checkThrowAndPush(now);
+        }
+
+        if (debugEl) debugEl.textContent = (info.join('\n') || 'no hands')
+            + `\ndetected: ${detected}   active: ${currentTech}   charge: ${charge(now).toFixed(2)}`
+            + `\nclone sign: ${cloneSign}   clones: ${cloneCount}   kamui: ${kamui.state}   subst: ${substUntil > now}`
+            + `\nseals: ${sealSeq.map(s => s.sign).join(' > ')}   sharingan: ${sharingan}   face: ${faceLm ? 'yes' : 'no'}`
+            + `\nsegmenter: ${segmenter ? 'ready' : (segLoading ? 'loading' : 'idle')}   face model: ${faceLandmarker ? 'ready' : (FACE_ON ? 'loading' : 'off')}`
+            + `\n(ratio >1.15 = extended, <0.95 = curled)`
+            + `\nkeys: 1-4 clones, 0 dismiss, k kamui, l substitution, b black flash, f fire, s sharingan, v/h/r force void/shrine/rasengan`;
+    }
+
+    function charge(now) {
+        return FOLLOW[currentTech] ? Math.min(1, (now - chargeStart) / CHARGE_MS) : 0;
+    }
+
+    function burst(x, y, radius, color, count, speed) { poof(x, y, radius, color, count, speed); }
+
+    function updateState(tech, silent = false) {
+        if (currentTech === tech) return;
+        const prev = currentTech, now = performance.now();
+
+        // Releasing a charged hand-held technique makes it explode where it was.
+        const ch = charge(now);
+        if (!silent && FOLLOW[prev] && ch > RELEASE_CHARGE) {
+            const p = particles.position, s = particles.scale.x;
+            burst(p.x, p.y, 14 * s + 10 * ch, TECH_BURST[prev], 1600, 1.6);
+            eventShake = Math.max(eventShake, 0.7 * ch);
+        }
+        // Blue + Red fusing: the purple appears at the meeting point with a flash of energy.
+        if (prev === 'duo' && tech === 'purple' && lastDuoHands) {
+            const a = handToWorld(lastDuoHands[0], lastDuoHands[0][8]), b = handToWorld(lastDuoHands[1], lastDuoHands[1][8]);
+            particles.position.set((a.x + b.x) / 2, (a.y + b.y) / 2, 0);
+            burst((a.x + b.x) / 2, (a.y + b.y) / 2, 14, TECH_BURST.purple, 1200, 1.4);
+            eventShake = Math.max(eventShake, 0.5);
+        }
+
+        currentTech = tech;
+        chargeStart = now;
+        shakeIntensity = (tech !== 'neutral' && tech !== 'duo') ? 0.4 : 0;
+        glowColor = TECH_GLOW[tech];
+        baseBloom = TECH_BLOOM[tech];
+        bloomPass.strength = baseBloom;
+        clearTimeout(nameTimer);
+        nameEl.innerText = TECH_NAMES[tech];
 
         for(let i=0; i<COUNT; i++) {
             let p;
-            if(tech === 'neutral') {
+            if(tech === 'neutral' || tech === 'duo') {
                 if(i < COUNT * 0.05) {
                     const r = 15 + Math.random()*20; const t = Math.random()*6.28; const ph = Math.random()*3.14;
                     p = { x: r*Math.sin(ph)*Math.cos(t), y: r*Math.sin(ph)*Math.sin(t), z: r*Math.cos(ph), r: 0.1, g: 0.1, b: 0.2, s: 0.4 };
@@ -224,30 +554,890 @@
             else if(tech === 'void') p = getVoid(i);
             else if(tech === 'purple') p = getPurple(i);
             else if(tech === 'shrine') p = getShrine(i);
-            
+            else if(tech === 'rasengan') p = getRasengan(i);
+
             targetPositions[i*3] = p.x; targetPositions[i*3+1] = p.y; targetPositions[i*3+2] = p.z;
             targetColors[i*3] = p.r; targetColors[i*3+1] = p.g; targetColors[i*3+2] = p.b;
             targetSizes[i] = p.s;
         }
     }
 
+    // --- Rasengan throw (fast swipe) and Purple fire (push at the camera) ---
+    function checkThrowAndPush(now) {
+        if (currentTech === 'rasengan' && anchorHand) {
+            const p = handToWorld(anchorHand, FOLLOW.rasengan.anchor(anchorHand));
+            moveHist.push({ t: now, x: p.x, y: p.y });
+            while (moveHist.length && now - moveHist[0].t > 150) moveHist.shift();
+            const old = moveHist[0], dt = (now - old.t) / 1000;
+            if (dt > 0.06) {
+                const vx = (p.x - old.x) / dt, vy = (p.y - old.y) / dt, speed = Math.hypot(vx, vy);
+                if (speed > THROW_SPEED * visibleHeight() && now - chargeStart > 300) {
+                    const fly = visibleHeight() * 1.6;  // world units per second
+                    projectile = { kind: 'rasengan', t0: now, dur: 600, vx: vx / speed * fly, vy: vy / speed * fly };
+                    showName('Rasengan!', 1200);
+                    moveHist.length = 0;
+                }
+            }
+        } else moveHist.length = 0;
+
+        if (currentTech === 'purple' && anchorHand) {
+            const s = handSize(anchorHand);
+            pushHist.push({ t: now, s });
+            while (pushHist.length && now - pushHist[0].t > 300) pushHist.shift();
+            const minS = Math.min(...pushHist.map(h => h.s));
+            if (now - chargeStart > 400 && s > minS * PUSH_GROWTH) {
+                projectile = { kind: 'purple', t0: now, dur: 700 };
+                showName('Hollow Purple!', 1500);
+                pushHist.length = 0;
+            }
+        } else pushHist.length = 0;
+    }
+
+    function updateProjectile(now, dt) {
+        const t = (now - projectile.t0) / projectile.dur;
+        if (projectile.kind === 'rasengan') {
+            particles.position.x += projectile.vx * dt;
+            particles.position.y += projectile.vy * dt;
+            particles.scale.setScalar(particles.scale.x * (1 + 1.8 * dt));  // flies toward the camera
+        } else {  // purple: drift to the centre and swell over the whole screen
+            particles.position.x += (0 - particles.position.x) * 0.08;
+            particles.position.y += (0 - particles.position.y) * 0.08;
+            particles.scale.setScalar(particles.scale.x + (5 - particles.scale.x) * 0.06);
+            bloomPass.strength = 4 + 4 * t;
+        }
+        if (t < 1) return;
+
+        const { x, y } = particles.position, s = particles.scale.x;
+        if (projectile.kind === 'rasengan') {
+            burst(x, y, 18 * s + 10, TECH_BURST.rasengan, 2200, 2);
+            eventShake = 1.0;
+        } else {
+            flashes.push({ kind: 'white', t0: now, dur: 700 });
+            burst(x, y, 60, TECH_BURST.purple, 3000, 3);
+            eventShake = 1.6;
+        }
+        projectile = null;
+        lockUntil = now + 800;
+        updateState('neutral', true);
+    }
+
+    // --- Black Flash: a fist punched at the camera ---
+    function checkBlackFlash(fist, now) {
+        if (!fist) { fistHist.length = 0; return; }
+        const s = handSize(fist);
+        fistHist.push({ t: now, s });
+        while (fistHist.length && now - fistHist[0].t > 250) fistHist.shift();
+        const minS = Math.min(...fistHist.map(h => h.s));
+        if (s > minS * BLACK_FLASH_GROWTH && now - lastBlackFlash > 1200) {
+            blackFlash(toScreen(avgPoint(fist, [0, 5, 9, 13, 17])), now);
+            fistHist.length = 0;
+        }
+    }
+    function blackFlash(at, now) {
+        lastBlackFlash = now;
+        flashes.push({ kind: 'black', t0: now, dur: 750, x: at.x, y: at.y, seed: Math.random() * 1000 });
+        eventShake = 1.4;
+        showName('Black Flash', 1500);
+    }
+
+    // --- Fire Release: seal sequence ☝️ → ✌️ → ✊ ---
+    function recordSeal(sign, now) {
+        if (sign === 'neutral' || sign === 'duo') return;
+        if (sealSeq.length && sealSeq[sealSeq.length - 1].sign === sign) return;
+        sealSeq.push({ sign, t: now });
+        if (sealSeq.length > 5) sealSeq.shift();
+        const n = sealSeq.length;
+        if (n >= FIRE_SEALS.length
+            && FIRE_SEALS.every((s, i) => sealSeq[n - FIRE_SEALS.length + i].sign === s)
+            && now - sealSeq[n - FIRE_SEALS.length].t < FIRE_SEAL_WINDOW_MS) startFire(now);
+    }
+    function startFire(now) {
+        fireUntil = now + FIRE_MS;
+        sealSeq.length = 0;
+        showName('Fire Release: Great Fireball Technique', FIRE_MS);
+    }
+
+    // --- One-shot action signs: 🤘 Kamui, pinky = Substitution ---
+    let actionCand = null, actionFrames = 0, lastActionTime = 0;
+    function onActionSign(sign, now) {
+        if (sign === actionCand) actionFrames++;
+        else { actionCand = sign; actionFrames = 1; }
+        if (!sign || actionFrames !== ACTION_STABLE_FRAMES || now - lastActionTime < 1500) return;
+        lastActionTime = now;
+        if (sign === 'kamui') toggleKamui(now);
+        else if (sign === 'subst') substitute(now);
+    }
+
+    // =====================================================================================
+    // Camera loop
+    // =====================================================================================
+    let segFrame = 0;
     const cameraUtils = new Camera(videoElement, {
         onFrame: async () => {
             canvasElement.width = videoElement.videoWidth;
             canvasElement.height = videoElement.videoHeight;
-            await hands.send({image: videoElement});
-        }, width: 640, height: 480
+            if (!videoElement.videoWidth) return;
+            const now = performance.now();
+            if (handLandmarker) onHandResults(handLandmarker.detectForVideo(videoElement, now).landmarks || [], now);
+            if (faceLandmarker) onFaceResults(faceLandmarker.detectForVideo(videoElement, now), now);
+            recordFx();
+            // Segment every frame while something needs the cut-out; otherwise every 6th frame
+            // just to keep learning the empty background.
+            if (segmenter && (stageActive(now) || ++segFrame % 6 === 0)) runSegmentation(now);
+        }, width: CAM_MODE ? 1280 : 640, height: CAM_MODE ? 720 : 480
     });
     cameraUtils.start();
 
+    // =====================================================================================
+    // Hand-held techniques follow the hand; domains stay centred and full size
+    // =====================================================================================
+    const FOLLOW = {
+        // anchor: point on the hand; radius: effect's base size; k: effect size in hand sizes
+        rasengan: { anchor: (lm) => avgPoint(lm, [0, 5, 9, 13, 17]), radius: 15, k: 1.2 },
+        red:      { anchor: (lm) => lm[8],                           radius: 12, k: 1.0 },
+        purple:   { anchor: (lm) => avgPoint(lm, [4, 8]),            radius: 20, k: 1.3 },
+    };
+    const FOLLOW_SMOOTHING = 0.35;  // 0..1, higher = snappier, lower = smoother
+
+    function updateFollow(now, dt) {
+        if (projectile) { updateProjectile(now, dt); return; }
+        const f = FOLLOW[currentTech];
+        const ch = charge(now);
+        let tx = 0, ty = 0, ts = 1;
+        if (f && anchorHand) {
+            const w = handToWorld(anchorHand, f.anchor(anchorHand));
+            tx = w.x; ty = w.y;
+            ts = Math.min(1.2, Math.max(0.15, w.handSize * f.k / f.radius)) * (1 + CHARGE_GROW * ch);
+        }
+        particles.position.x += (tx - particles.position.x) * FOLLOW_SMOOTHING;
+        particles.position.y += (ty - particles.position.y) * FOLLOW_SMOOTHING;
+        particles.scale.setScalar(particles.scale.x + (ts - particles.scale.x) * FOLLOW_SMOOTHING);
+        bloomPass.strength = baseBloom + 1.8 * ch + (fireUntil > now ? 1.5 : 0);
+    }
+
+    // --- Blue + Red orbs, one on each index fingertip ---
+    function makeOrb(n, fn) {
+        const g = new THREE.BufferGeometry(), pos = new Float32Array(n * 3), col = new Float32Array(n * 3);
+        for (let i = 0; i < n; i++) {
+            const p = fn(i / n);
+            pos.set([p.x, p.y, p.z], i * 3); col.set([p.r, p.g, p.b], i * 3);
+        }
+        g.setAttribute('position', new THREE.BufferAttribute(pos, 3));
+        g.setAttribute('color', new THREE.BufferAttribute(col, 3));
+        const o = new THREE.Points(g, new THREE.PointsMaterial({ size: 0.35, vertexColors: true, blending: THREE.AdditiveBlending, transparent: true, depthWrite: false }));
+        o.frustumCulled = false; o.visible = false; o.scale.setScalar(0.001);
+        scene.add(o);
+        return o;
+    }
+    const sphere = (r) => { const th = Math.random() * 6.283, ph = Math.acos(2 * Math.random() - 1); return [r * Math.sin(ph) * Math.cos(th), r * Math.sin(ph) * Math.sin(th), r * Math.cos(ph)]; };
+    const blueOrb = makeOrb(6000, (t) => {
+        if (t < 0.15) { const [x, y, z] = sphere(Math.random() * 4); return { x, y, z, r: 1.0, g: 1.5, b: 3.0 }; }
+        const a = t * 40, rad = 2 + (1 - t) * 16;  // spiral collapsing inward
+        return { x: rad * Math.cos(a), y: rad * Math.sin(a), z: (Math.random() - 0.5) * 3, r: 0.1, g: 0.4 * (1.2 - t), b: 1.6 * (1.2 - t) };
+    });
+    const redOrb = makeOrb(6000, (t) => {
+        if (t < 0.15) { const [x, y, z] = sphere(Math.random() * 4); return { x, y, z, r: 3.0, g: 0.5, b: 0.4 }; }
+        const a = t * 15 + (Math.floor(t * 6000) % 3) * 2.094, rad = 2 + t * 16;  // three arms pushing out
+        return { x: rad * Math.cos(a), y: rad * Math.sin(a), z: (Math.random() - 0.5) * 4 * t, r: 1.2, g: 0.05, b: 0.05 };
+    });
+
+    function updateDuo() {
+        const on = currentTech === 'duo' && lastDuoHands;
+        [blueOrb, redOrb].forEach((orb, i) => {
+            let tx = orb.position.x, ty = orb.position.y, ts = 0.001;
+            if (on) {
+                const lm = lastDuoHands[i], w = handToWorld(lm, lm[8]);
+                tx = w.x; ty = w.y; ts = Math.min(1.0, Math.max(0.1, w.handSize * 0.9 / 12));
+                if (!orb.visible) orb.position.set(tx, ty, 0);
+                orb.visible = true;
+            }
+            orb.position.x += (tx - orb.position.x) * FOLLOW_SMOOTHING;
+            orb.position.y += (ty - orb.position.y) * FOLLOW_SMOOTHING;
+            orb.scale.setScalar(orb.scale.x + (ts - orb.scale.x) * 0.25);
+            if (!on && orb.scale.x < 0.01) orb.visible = false;
+        });
+        blueOrb.rotation.z += 0.18;
+        redOrb.rotation.z -= 0.15;
+    }
+
+    // =====================================================================================
+    // Stage: the person cut-out layer (clones, domain backgrounds, Kamui, Substitution)
+    // =====================================================================================
+    let cloneCount = 0, cloneUntil = 0;
+    let cloneCand = 0, cloneCandFrames = 0;
+    let kamui = { state: 'none', t0: 0 };  // none | vanishing | hidden | appearing
+    let substUntil = 0;
+    let domainAlpha = 0, domainKind = null;
+
+    const makeLayer = (id) => { const c = document.createElement('canvas'); c.id = id; document.body.appendChild(c); return [c, c.getContext('2d')]; };
+    const [stageCanvas, stageCtx] = makeLayer('clone-canvas');
+    const [faceCanvas, faceCtx] = makeLayer('face-canvas');
+    const [flashCanvas, flashCtx] = makeLayer('flash-canvas');
+    const fitLayer = (c) => { if (c.width !== window.innerWidth || c.height !== window.innerHeight) { c.width = window.innerWidth; c.height = window.innerHeight; } };
+
+    const makeCanvas = () => { const c = document.createElement('canvas'); return [c, c.getContext('2d', { willReadFrequently: true })]; };
+    const [smallCanvas, smallCtx] = makeCanvas();   // downscaled frame fed to the segmenter
+    const [maskCanvas, maskCtx] = makeCanvas();     // person mask as alpha
+    const [fullCut, fullCtx] = makeCanvas();        // you, cut out at full resolution
+    const [plate, plateCtx] = makeCanvas();         // learned empty background (for vanishing)
+    const [tmpCanvas, tmpCtx] = makeCanvas();
+    const cloneBuffer = Array.from({ length: BUFFER_FRAMES }, makeCanvas);  // recent cut-outs for delayed clones
+    let bufIdx = 0, bufFilled = 0, maskData = null, plateReady = false;
+    let personCenter = { x: 0.5, y: 0.45 }, personBox = null;  // normalised video coords
+
+    const hidden = (now) => kamui.state !== 'none' || substUntil > now;
+    const stageActive = (now) => cloneCount > 0 || domainAlpha > 0.01 || currentTech === 'void' || currentTech === 'shrine' || hidden(now);
+
+    function slotRect(slot, r) {
+        const w = r.dw * slot.s, h = r.dh * slot.s;
+        return { x: r.ox + (r.dw - w) / 2 + slot.dx * r.dw, y: r.oy + r.dh - h, w, h };  // feet on the frame's bottom edge
+    }
+
+    function runSegmentation(now) {
+        const vw = videoElement.videoWidth, vh = videoElement.videoHeight;
+        if (!vw) return;
+        const sh = Math.round(SEG_W * vh / vw);
+        if (smallCanvas.width !== SEG_W || smallCanvas.height !== sh) {
+            for (const c of [smallCanvas, plate, tmpCanvas, ...cloneBuffer.map(([c]) => c)]) { c.width = SEG_W; c.height = sh; }
+            bufFilled = 0; plateReady = false;
+        }
+        if (fullCut.width !== vw || fullCut.height !== vh) { fullCut.width = vw; fullCut.height = vh; }
+
+        smallCtx.drawImage(videoElement, 0, 0, SEG_W, sh);
+        const result = segmenter.segmentForVideo(smallCanvas, now);
+        const masks = result.confidenceMasks || [];
+        const mask = masks[masks.length - 1];
+        if (mask) {
+            const mw = mask.width, mh = mask.height;
+            if (maskCanvas.width !== mw || maskCanvas.height !== mh) {
+                maskCanvas.width = mw; maskCanvas.height = mh;
+                maskData = maskCtx.createImageData(mw, mh);
+            }
+            const conf = mask.getAsFloat32Array();
+            const px = maskData.data;
+            let n = 0, sx = 0, sy = 0, x0 = mw, y0 = mh, x1 = 0, y1 = 0;
+            for (let i = 0; i < conf.length; i++) {
+                px[i * 4 + 3] = Math.max(0, Math.min(255, (conf[i] - 0.35) * 850));  // soft edge around 0.35..0.65
+                if (conf[i] > 0.5 && (i & 3) === 0) {  // sample every 4th pixel for the person's position
+                    const x = i % mw, y = (i / mw) | 0;
+                    n++; sx += x; sy += y;
+                    if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y;
+                }
+            }
+            maskCtx.putImageData(maskData, 0, 0);
+            if (n > 200) {
+                personCenter = { x: sx / n / mw, y: sy / n / mh };
+                personBox = { x0: x0 / mw, y0: y0 / mh, x1: x1 / mw, y1: y1 / mh };
+            } else personBox = null;
+        }
+        result.close();
+
+        // Delayed cut-outs for the clones
+        const [, bctx] = cloneBuffer[bufIdx % BUFFER_FRAMES];
+        bctx.globalCompositeOperation = 'source-over';
+        bctx.clearRect(0, 0, SEG_W, sh);
+        bctx.drawImage(smallCanvas, 0, 0);
+        bctx.globalCompositeOperation = 'destination-in';
+        bctx.drawImage(maskCanvas, 0, 0, SEG_W, sh);
+        bufIdx++; bufFilled = Math.min(bufFilled + 1, BUFFER_FRAMES);
+
+        // Full-resolution cut-out of you
+        fullCtx.globalCompositeOperation = 'source-over';
+        fullCtx.drawImage(videoElement, 0, 0);
+        fullCtx.globalCompositeOperation = 'destination-in';
+        fullCtx.drawImage(maskCanvas, 0, 0, vw, vh);
+
+        // Learn the empty background: copy every pixel you're not covering (with a margin).
+        if (!plateReady) {
+            plateCtx.filter = 'blur(24px)'; plateCtx.drawImage(smallCanvas, 0, 0); plateCtx.filter = 'none';
+            plateReady = true;
+        }
+        if (!hidden(now)) {
+            tmpCtx.globalCompositeOperation = 'source-over';
+            tmpCtx.clearRect(0, 0, SEG_W, sh);
+            tmpCtx.drawImage(smallCanvas, 0, 0);
+            tmpCtx.globalCompositeOperation = 'destination-out';
+            tmpCtx.filter = 'blur(10px)';
+            tmpCtx.drawImage(maskCanvas, 0, 0, SEG_W, sh);
+            tmpCtx.drawImage(maskCanvas, 0, 0, SEG_W, sh);
+            tmpCtx.filter = 'none';
+            tmpCtx.globalCompositeOperation = 'source-over';
+            plateCtx.drawImage(tmpCanvas, 0, 0);
+        }
+
+        drawStage(now);
+    }
+
+    // --- Domain backgrounds ---
+    const bgCache = {};
+    function domainBackground(kind, W, H) {
+        const key = `${kind}${W}x${H}`;
+        if (bgCache[key]) return bgCache[key];
+        const c = document.createElement('canvas'); c.width = W; c.height = H;
+        const g = c.getContext('2d');
+        if (kind === 'void') {
+            const grad = g.createRadialGradient(W / 2, H * 0.45, 0, W / 2, H * 0.45, Math.max(W, H) * 0.75);
+            grad.addColorStop(0, '#ffffff'); grad.addColorStop(0.03, '#bff4ff'); grad.addColorStop(0.12, '#1b4a8a');
+            grad.addColorStop(0.4, '#07102a'); grad.addColorStop(1, '#000005');
+            g.fillStyle = grad; g.fillRect(0, 0, W, H);
+            for (let i = 0; i < 1200; i++) {
+                g.fillStyle = `rgba(${200 + Math.random() * 55},${220 + Math.random() * 35},255,${Math.random() * 0.9})`;
+                const s = Math.random() < 0.05 ? 2.5 : 1.2;
+                g.fillRect(Math.random() * W, Math.random() * H, s, s);
+            }
+        } else {  // shrine
+            const grad = g.createLinearGradient(0, 0, 0, H);
+            grad.addColorStop(0, '#3a0000'); grad.addColorStop(0.55, '#140000'); grad.addColorStop(1, '#000');
+            g.fillStyle = grad; g.fillRect(0, 0, W, H);
+            // blood moon
+            const mx = W * 0.78, my = H * 0.22, mr = H * 0.12;
+            const glow = g.createRadialGradient(mx, my, mr * 0.6, mx, my, mr * 3);
+            glow.addColorStop(0, 'rgba(255,40,20,0.5)'); glow.addColorStop(1, 'rgba(255,0,0,0)');
+            g.fillStyle = glow; g.fillRect(0, 0, W, H);
+            g.fillStyle = '#c2110a'; g.beginPath(); g.arc(mx, my, mr, 0, Math.PI * 2); g.fill();
+            // shrine silhouette: curved roof + pillars
+            g.fillStyle = '#050000';
+            const base = H * 0.78, cx = W / 2, rw = W * 0.42;
+            g.beginPath();
+            g.moveTo(cx - rw, base - H * 0.18);
+            g.quadraticCurveTo(cx - rw * 0.5, base - H * 0.22, cx, base - H * 0.36);
+            g.quadraticCurveTo(cx + rw * 0.5, base - H * 0.22, cx + rw, base - H * 0.18);
+            g.lineTo(cx + rw * 0.8, base - H * 0.15); g.lineTo(cx - rw * 0.8, base - H * 0.15);
+            g.closePath(); g.fill();
+            for (const f of [-0.65, -0.3, 0.3, 0.65]) g.fillRect(cx + rw * f - W * 0.012, base - H * 0.16, W * 0.024, H * 0.3);
+            g.fillRect(0, base + H * 0.12, W, H);
+            // vignette
+            const v = g.createRadialGradient(W / 2, H / 2, H * 0.3, W / 2, H / 2, Math.max(W, H) * 0.8);
+            v.addColorStop(0, 'rgba(0,0,0,0)'); v.addColorStop(1, 'rgba(0,0,0,0.8)');
+            g.fillStyle = v; g.fillRect(0, 0, W, H);
+        }
+        return (bgCache[key] = c);
+    }
+
+    function drawDomainBackground(kind, r, now) {
+        const g = stageCtx, bg = domainBackground(kind, r.W, r.H);
+        if (kind === 'void') {
+            // slow rotation of the cosmos + streams of "infinite information" rushing outward
+            g.save();
+            g.translate(r.W / 2, r.H * 0.45); g.rotate(now * 0.00004); g.scale(2.6, 2.6);  // oversized so rotating never shows the corners
+            g.drawImage(bg, -r.W / 2, -r.H * 0.45);
+            g.restore();
+            g.lineWidth = 1.5;
+            for (let i = 0; i < 70; i++) {
+                const a = i * 2.399, t = ((now / 1000) * (0.25 + (i % 7) * 0.05) + i * 0.137) % 1;
+                const d0 = t * r.W * 0.9, d1 = d0 + 30 + t * 140;
+                g.strokeStyle = `rgba(${i % 3 ? 180 : 255},240,255,${0.5 * (1 - t)})`;
+                g.beginPath();
+                g.moveTo(r.W / 2 + Math.cos(a) * d0, r.H * 0.45 + Math.sin(a) * d0);
+                g.lineTo(r.W / 2 + Math.cos(a) * d1, r.H * 0.45 + Math.sin(a) * d1);
+                g.stroke();
+            }
+        } else {
+            g.drawImage(bg, 0, 0);
+            g.fillStyle = `rgba(120,0,0,${0.08 + 0.06 * Math.sin(now / 180)})`;  // ominous pulse
+            g.fillRect(0, 0, r.W, r.H);
+        }
+    }
+
+    function drawStage(now) {
+        const r = videoRect();
+        fitLayer(stageCanvas);
+        const g = stageCtx;
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.clearRect(0, 0, r.W, r.H);
+
+        const domainNow = (currentTech === 'void' || currentTech === 'shrine') ? currentTech : null;
+        if (domainNow) domainKind = domainNow;
+        domainAlpha += ((domainNow ? 1 : 0) - domainAlpha) * 0.12;
+        const isHidden = hidden(now);
+        if (!cloneCount && domainAlpha < 0.01 && !isHidden) return;
+
+        const mirror = () => g.setTransform(-1, 0, 0, 1, r.W, 0);
+        if (isHidden && plateReady) { mirror(); g.drawImage(plate, r.ox, r.oy, r.dw, r.dh); }
+        if (domainAlpha > 0.01 && domainKind) {
+            g.setTransform(1, 0, 0, 1, 0, 0);
+            g.globalAlpha = domainAlpha;
+            drawDomainBackground(domainKind, r, now);
+            g.globalAlpha = 1;
+        }
+
+        mirror();
+        if (cloneCount && bufFilled) {
+            for (let k = cloneCount - 1; k >= 0; k--) {  // farthest (smallest) first
+                const slot = CLONE_SLOTS[k];
+                const back = Math.min(slot.delay, bufFilled - 1);
+                const [buf] = cloneBuffer[(bufIdx - 1 - back + BUFFER_FRAMES * 1000) % BUFFER_FRAMES];
+                const rect = slotRect(slot, r);
+                g.drawImage(buf, rect.x, rect.y, rect.w, rect.h);
+            }
+        }
+
+        if (kamui.state === 'vanishing' || kamui.state === 'appearing') {
+            const t = Math.min(1, (now - kamui.t0) / KAMUI_MS);
+            drawKamuiSwirl(kamui.state === 'vanishing' ? t : 1 - t, r);
+        } else if (!isHidden) {
+            g.drawImage(fullCut, r.ox, r.oy, r.dw, r.dh);  // the real you stays in front
+        }
+        if (substUntil > now) drawLog(r);
+        g.setTransform(1, 0, 0, 1, 0, 0);
+    }
+
+    // --- Kamui: twist into a vortex and vanish (🤘 again to come back) ---
+    function toggleKamui(now) {
+        if (!segmenter || !plateReady) { showName('Kamui (loading...)', 1000); return; }
+        if (kamui.state === 'none') { kamui = { state: 'vanishing', t0: now }; showName('Kamui', 1500); }
+        else if (kamui.state === 'hidden') { kamui = { state: 'appearing', t0: now }; showName('Kamui', 1500); }
+    }
+    function updateKamui(now) {
+        if (kamui.state === 'vanishing' && now - kamui.t0 > KAMUI_MS) kamui = { state: 'hidden', t0: now };
+        if (kamui.state === 'appearing' && now - kamui.t0 > KAMUI_MS) kamui = { state: 'none', t0: now };
+    }
+    function drawKamuiSwirl(p, r) {
+        const g = stageCtx;
+        const cx = r.ox + personCenter.x * r.dw, cy = r.oy + personCenter.y * r.dh;
+        for (let ghost = 3; ghost >= 0; ghost--) {
+            const q = Math.max(0, p - ghost * 0.04);
+            g.save();
+            g.translate(cx, cy);
+            g.rotate(q * q * Math.PI * 6);
+            g.scale(Math.max(0.001, 1 - q), Math.max(0.001, 1 - q));
+            g.translate(-cx, -cy);
+            g.globalAlpha = (ghost === 0 ? 1 : 0.3) * (1 - q * 0.6);
+            g.drawImage(fullCut, r.ox, r.oy, r.dw, r.dh);
+            g.restore();
+        }
+        g.globalAlpha = 1;
+        // the vortex itself
+        const R = r.dh * 0.35 * Math.sin(p * Math.PI);
+        g.save();
+        g.translate(cx, cy);
+        g.rotate(p * 8);
+        for (let arm = 0; arm < 6; arm++) {
+            g.beginPath();
+            for (let s = 0; s <= 40; s++) {
+                const t = s / 40, a = arm * Math.PI / 3 + t * 5, d = t * R;
+                s ? g.lineTo(Math.cos(a) * d, Math.sin(a) * d) : g.moveTo(0, 0);
+            }
+            g.strokeStyle = `rgba(30,0,40,${0.6 * Math.sin(p * Math.PI)})`;
+            g.lineWidth = 3 + 8 * (1 - p);
+            g.stroke();
+        }
+        g.restore();
+    }
+
+    // --- Substitution: poof, and a log takes your place ---
+    function substitute(now) {
+        if (!segmenter || !plateReady || kamui.state !== 'none') { showName('Substitution (loading...)', 1000); return; }
+        substUntil = now + SUBST_MS;
+        poofPerson();
+        showName('Substitution Jutsu', 1500);
+    }
+    function poofPerson() {
+        const s = toScreen(personCenter), w = screenToWorld(s.x, s.y);
+        const h = personBox ? (personBox.y1 - personBox.y0) * videoRect().dh : window.innerHeight * 0.6;
+        poof(w.x, w.y, h * 0.45 * w.unitsPerPx, [0.3, 0.3, 0.32], 900, 1.2);
+    }
+    function updateSubst(now) {
+        if (substUntil && now > substUntil) { substUntil = 0; poofPerson(); }
+    }
+    function drawLog(r) {
+        const g = stageCtx;
+        const b = personBox || { x0: 0.35, y0: 0.2, x1: 0.65, y1: 1 };
+        const cx = r.ox + ((b.x0 + b.x1) / 2) * r.dw;
+        const h = (b.y1 - b.y0) * r.dh * 0.75, w = h * 0.32;
+        const top = r.oy + b.y1 * r.dh - h;
+        g.save();
+        g.translate(cx, top + h / 2); g.rotate(0.08); g.translate(-cx, -(top + h / 2));
+        const bark = g.createLinearGradient(cx - w / 2, 0, cx + w / 2, 0);
+        bark.addColorStop(0, '#3b2412'); bark.addColorStop(0.35, '#7a4b25'); bark.addColorStop(0.65, '#6a3f1d'); bark.addColorStop(1, '#2e1a0c');
+        g.fillStyle = bark;
+        g.fillRect(cx - w / 2, top, w, h);
+        g.strokeStyle = 'rgba(30,15,5,0.7)'; g.lineWidth = 2;
+        for (let i = 0; i < 9; i++) {  // bark grooves
+            const x = cx - w / 2 + (i + 0.5) * w / 9;
+            g.beginPath(); g.moveTo(x, top + 4);
+            for (let y = top; y < top + h; y += h / 12) g.lineTo(x + Math.sin(y * 0.05 + i) * 3, y);
+            g.stroke();
+        }
+        g.fillStyle = '#c99a62';  // cut top with growth rings
+        g.beginPath(); g.ellipse(cx, top, w / 2, w * 0.18, 0, 0, Math.PI * 2); g.fill();
+        g.strokeStyle = '#8a5a2b'; g.lineWidth = 1.5;
+        for (let k = 1; k <= 3; k++) { g.beginPath(); g.ellipse(cx, top, w / 2 * k / 4, w * 0.18 * k / 4, 0, 0, Math.PI * 2); g.stroke(); }
+        g.restore();
+    }
+
+    // --- Shadow clones ---
+    function poofSlots(from, to) {
+        const r = videoRect();
+        for (let k = from; k < to; k++) {
+            const rect = slotRect(CLONE_SLOTS[k], r);
+            const w = screenToWorld(r.W - (rect.x + rect.w / 2), rect.y + rect.h * 0.45);  // mirrored x
+            poof(w.x, w.y, rect.h * 0.32 * w.unitsPerPx);
+        }
+    }
+    function onCloneSign(n) {
+        if (n === cloneCand) cloneCandFrames++;
+        else { cloneCand = n; cloneCandFrames = 1; }
+        if (!n || cloneCandFrames < CLONE_STABLE_FRAMES) return;
+        activateClones(n);
+    }
+    function activateClones(n) {
+        n = Math.min(n, CLONE_SLOTS.length);
+        if (!cloneCount) bufFilled = 0;  // don't show stale frames from background learning
+        if (n > cloneCount) poofSlots(cloneCount, n);
+        else if (n < cloneCount) poofSlots(n, cloneCount);
+        if (n !== cloneCount) showName(`Shadow Clone Jutsu ×${n}`, 2000);
+        cloneCount = n;
+        cloneUntil = performance.now() + CLONE_DURATION_MS;
+        loadSegmenter();
+    }
+    function updateClones(now) {
+        if (cloneCount && now > cloneUntil) {
+            poofSlots(0, cloneCount);
+            cloneCount = 0;
+        }
+    }
+
+    // Clones cast hand-held techniques too: one extra copy of the particle effect per clone,
+    // sharing the same particles, placed on the clone's hand with the clone's delay.
+    const cloneFx = CLONE_SLOTS.map(() => {
+        const p = new THREE.Points(particles.geometry, particles.material);
+        p.frustumCulled = false; p.visible = false;
+        scene.add(p);
+        return p;
+    });
+    const fxHistory = [];  // per camera frame: active technique + the hand it follows
+    function recordFx() {
+        fxHistory.push({ tech: projectile ? 'neutral' : currentTech, hand: anchorHand });
+        if (fxHistory.length > BUFFER_FRAMES + 5) fxHistory.shift();
+    }
+    function updateCloneFx() {
+        const r = videoRect();
+        cloneFx.forEach((fx, k) => {
+            const slot = CLONE_SLOTS[k];
+            const past = fxHistory[fxHistory.length - 1 - Math.min(slot.delay, fxHistory.length - 1)];
+            const f = past && FOLLOW[past.tech];
+            if (k >= cloneCount || !bufFilled || !f || !past.hand) { fx.visible = false; return; }
+
+            const lm = past.hand, pt = f.anchor(lm), rect = slotRect(slot, r);
+            const w = screenToWorld(r.W - (rect.x + pt.x * rect.w), rect.y + pt.y * rect.h);  // mirrored x
+            const handPx = Math.hypot((lm[0].x - lm[9].x) * rect.w, (lm[0].y - lm[9].y) * rect.h);
+            const scale = Math.min(1.2, Math.max(0.1, handPx * w.unitsPerPx * f.k / f.radius));
+
+            if (!fx.visible) { fx.position.set(w.x, w.y, 0); fx.scale.setScalar(scale); fx.visible = true; }
+            fx.position.x += (w.x - fx.position.x) * FOLLOW_SMOOTHING;
+            fx.position.y += (w.y - fx.position.y) * FOLLOW_SMOOTHING;
+            fx.scale.setScalar(fx.scale.x + (scale - fx.scale.x) * FOLLOW_SMOOTHING);
+            fx.rotation.copy(particles.rotation);
+        });
+    }
+
+    // =====================================================================================
+    // Face: Sharingan (double blink), Gojo's eyes (Infinite Void), Sukuna's marks (Shrine)
+    // =====================================================================================
+    let faceLm = null, sharingan = false, sharinganT0 = 0;
+    let eyesClosed = false, closedAt = 0, blinks = [];
+
+    function onFaceResults(res, now) {
+        faceLm = (res.faceLandmarks && res.faceLandmarks[0]) || null;
+        const cats = (res.faceBlendshapes && res.faceBlendshapes[0] && res.faceBlendshapes[0].categories) || [];
+        const score = (name) => (cats.find(c => c.categoryName === name) || { score: 0 }).score;
+        if (faceLm) {
+            const closed = score('eyeBlinkLeft') > 0.55 && score('eyeBlinkRight') > 0.55;
+            if (closed && !eyesClosed) { eyesClosed = true; closedAt = now; }
+            else if (!closed && eyesClosed) {
+                eyesClosed = false;
+                if (now - closedAt < 450) {  // a quick blink, not a long eye close
+                    blinks = blinks.filter(t => now - t < 900);
+                    blinks.push(now);
+                    if (blinks.length >= 2) { toggleSharingan(now); blinks = []; }
+                }
+            }
+        }
+        drawFace(now);
+    }
+    function toggleSharingan(now) {
+        sharingan = !sharingan; sharinganT0 = now;
+        showName(sharingan ? 'Sharingan' : 'Sharingan: off', 1200);
+    }
+
+    function drawFace(now) {
+        fitLayer(faceCanvas);
+        const g = faceCtx, r = videoRect();
+        g.setTransform(1, 0, 0, 1, 0, 0);
+        g.clearRect(0, 0, r.W, r.H);
+        if (!faceLm || hidden(now)) return;
+        const gojo = currentTech === 'void', sukuna = currentTech === 'shrine';
+        if (!sharingan && !gojo && !sukuna) return;
+
+        g.setTransform(-1, 0, 0, 1, r.W, 0);  // mirror, like the video
+        const P = (i) => ({ x: r.ox + faceLm[i].x * r.dw, y: r.oy + faceLm[i].y * r.dh });
+        const d = (a, b) => Math.hypot(a.x - b.x, a.y - b.y);
+        // Iris: centre + radius from its 4 edge points.
+        const irises = [468, 473].map((c) => ({
+            c: P(c), r: [1, 2, 3, 4].reduce((s, k) => s + d(P(c), P(c + k)), 0) / 4,
+        }));
+        // Eyelid outlines: the iris is drawn only inside them, so the lids cover it like a real eye
+        // (and it disappears when the eye closes).
+        const EYELIDS = [
+            [33, 7, 163, 144, 145, 153, 154, 155, 133, 173, 157, 158, 159, 160, 161, 246],
+            [263, 249, 390, 373, 374, 380, 381, 382, 362, 398, 384, 385, 386, 387, 388, 466],
+        ];
+        const eyes = EYELIDS.map((ids) => {
+            const pts = ids.map(P);
+            const cx = pts.reduce((s, p) => s + p.x, 0) / pts.length, cy = pts.reduce((s, p) => s + p.y, 0) / pts.length;
+            const iris = irises.reduce((best, ir) => (d(ir.c, { x: cx, y: cy }) < d(best.c, { x: cx, y: cy }) ? ir : best));
+            return { pts, iris };
+        });
+        const clipToEye = (pts) => {
+            g.beginPath();
+            pts.forEach((p, i) => (i ? g.lineTo(p.x, p.y) : g.moveTo(p.x, p.y)));
+            g.closePath();
+            g.clip();
+        };
+
+        if (sukuna) drawSukunaMarks(g, P, d);
+        if (gojo || sharingan) for (const { pts, iris: { c, r: ir } } of eyes) {
+            if (gojo) {  // soft glow spills past the lids, the iris itself stays inside
+                g.globalCompositeOperation = 'lighter';
+                const glow = g.createRadialGradient(c.x, c.y, 0, c.x, c.y, ir * 2.2);
+                glow.addColorStop(0, 'rgba(160,240,255,0.55)'); glow.addColorStop(1, 'rgba(0,120,255,0)');
+                g.fillStyle = glow; g.beginPath(); g.arc(c.x, c.y, ir * 2.2, 0, Math.PI * 2); g.fill();
+                g.globalCompositeOperation = 'source-over';
+            }
+            g.save();
+            clipToEye(pts);
+            if (gojo) {
+                const iris = g.createRadialGradient(c.x, c.y, 0, c.x, c.y, ir);
+                iris.addColorStop(0, '#f2feff'); iris.addColorStop(0.45, '#8fe8ff'); iris.addColorStop(1, '#2a9fd6');
+                g.fillStyle = iris; g.beginPath(); g.arc(c.x, c.y, ir, 0, Math.PI * 2); g.fill();
+            } else drawSharinganEye(g, c, ir, now);
+            g.restore();
+        }
+        g.setTransform(1, 0, 0, 1, 0, 0);
+    }
+
+    function drawSharinganEye(g, c, ir, now) {
+        const spin = (now - sharinganT0) * 0.004 + Math.max(0, 1 - (now - sharinganT0) / 600) * 12;  // whirls in, then turns slowly
+        const fill = g.createRadialGradient(c.x, c.y, ir * 0.2, c.x, c.y, ir);
+        fill.addColorStop(0, '#ff2a2a'); fill.addColorStop(1, '#8c0000');
+        g.fillStyle = fill; g.beginPath(); g.arc(c.x, c.y, ir, 0, Math.PI * 2); g.fill();
+        g.strokeStyle = '#120000'; g.lineWidth = ir * 0.12; g.stroke();
+        g.strokeStyle = 'rgba(20,0,0,0.6)'; g.lineWidth = ir * 0.06;
+        g.beginPath(); g.arc(c.x, c.y, ir * 0.6, 0, Math.PI * 2); g.stroke();
+        g.fillStyle = '#0a0000';
+        g.beginPath(); g.arc(c.x, c.y, ir * 0.22, 0, Math.PI * 2); g.fill();
+        for (let k = 0; k < 3; k++) {  // tomoe
+            const a = spin + k * 2.094, tx = c.x + Math.cos(a) * ir * 0.6, ty = c.y + Math.sin(a) * ir * 0.6;
+            g.beginPath(); g.arc(tx, ty, ir * 0.14, 0, Math.PI * 2); g.fill();
+            g.beginPath();
+            g.moveTo(tx + Math.cos(a + 1.57) * ir * 0.14, ty + Math.sin(a + 1.57) * ir * 0.14);
+            g.quadraticCurveTo(tx + Math.cos(a - 0.6) * ir * 0.35, ty + Math.sin(a - 0.6) * ir * 0.35, tx + Math.cos(a - 1.2) * ir * 0.3, ty + Math.sin(a - 1.2) * ir * 0.3);
+            g.lineTo(tx + Math.cos(a - 1.57) * ir * 0.1, ty + Math.sin(a - 1.57) * ir * 0.1);
+            g.fill();
+        }
+    }
+
+    function drawSukunaMarks(g, P, d) {
+        const top = P(10), chin = P(152);
+        const len = d(top, chin) || 1;
+        const down = { x: (chin.x - top.x) / len, y: (chin.y - top.y) / len };
+        g.strokeStyle = '#1a0606'; g.lineCap = 'round';
+        for (const [outer, inner] of [[33, 133], [263, 362]]) {
+            const o = P(outer), i = P(inner), w = d(o, i);
+            const c = { x: (o.x + i.x) / 2, y: (o.y + i.y) / 2 };
+            const ang = Math.atan2(i.y - o.y, i.x - o.x);
+            // second pair of eyes just under the real ones
+            const e = { x: c.x + down.x * w * 0.8, y: c.y + down.y * w * 0.8 };
+            g.save(); g.translate(e.x, e.y); g.rotate(ang);
+            g.fillStyle = '#efe2c8'; g.beginPath(); g.ellipse(0, 0, w * 0.36, w * 0.12, 0, 0, Math.PI * 2); g.fill();
+            g.lineWidth = w * 0.05; g.stroke();
+            g.fillStyle = '#7a0000'; g.beginPath(); g.arc(0, 0, w * 0.1, 0, Math.PI * 2); g.fill();
+            g.fillStyle = '#000'; g.beginPath(); g.ellipse(0, 0, w * 0.025, w * 0.085, 0, 0, Math.PI * 2); g.fill();
+            g.restore();
+            // two stripes across the cheek below
+            g.lineWidth = w * 0.09;
+            for (let k = 0; k < 2; k++) {
+                const s = { x: e.x + down.x * w * (0.4 + k * 0.25), y: e.y + down.y * w * (0.4 + k * 0.25) };
+                g.beginPath();
+                g.moveTo(s.x - Math.cos(ang) * w * 0.35, s.y - Math.sin(ang) * w * 0.35);
+                g.lineTo(s.x + Math.cos(ang) * w * 0.3, s.y + Math.sin(ang) * w * 0.3);
+                g.stroke();
+            }
+        }
+        // forehead marks
+        const f = P(151), w = d(P(33), P(263)) * 0.25;
+        g.lineWidth = w * 0.3;
+        for (const side of [-1, 1]) {
+            const ang = Math.atan2(down.x, -down.y);  // across the face
+            g.beginPath();
+            g.moveTo(f.x + Math.cos(ang) * side * w * 0.3, f.y + Math.sin(ang) * side * w * 0.3);
+            g.lineTo(f.x + Math.cos(ang) * side * w * 1.6, f.y + Math.sin(ang) * side * w * 1.6 - down.y * w * 0.3);
+            g.stroke();
+        }
+    }
+
+    // =====================================================================================
+    // Particle systems: smoke / bursts, fire
+    // =====================================================================================
+    const softTex = (() => {
+        const c = document.createElement('canvas'); c.width = c.height = 64;
+        const g = c.getContext('2d'), grad = g.createRadialGradient(32, 32, 0, 32, 32, 32);
+        grad.addColorStop(0, 'rgba(255,255,255,1)'); grad.addColorStop(1, 'rgba(255,255,255,0)');
+        g.fillStyle = grad; g.fillRect(0, 0, 64, 64);
+        return new THREE.CanvasTexture(c);
+    })();
+    function makeSystem(count, size) {
+        const geo = new THREE.BufferGeometry();
+        const sys = {
+            count, next: 0, geo,
+            pos: new Float32Array(count * 3).fill(9999), col: new Float32Array(count * 3),
+            base: new Float32Array(count * 3), vel: new Float32Array(count * 3),
+            life: new Float32Array(count), decay: new Float32Array(count),
+        };
+        geo.setAttribute('position', new THREE.BufferAttribute(sys.pos, 3));
+        geo.setAttribute('color', new THREE.BufferAttribute(sys.col, 3));
+        const pts = new THREE.Points(geo, new THREE.PointsMaterial({ size, map: softTex, vertexColors: true, transparent: true, depthWrite: false, blending: THREE.AdditiveBlending }));
+        pts.frustumCulled = false;
+        scene.add(pts);
+        return sys;
+    }
+    function emit(sys, x, y, z, vx, vy, vz, color, decay) {
+        const i = sys.next++ % sys.count;
+        sys.pos[i*3] = x; sys.pos[i*3+1] = y; sys.pos[i*3+2] = z;
+        sys.vel[i*3] = vx; sys.vel[i*3+1] = vy; sys.vel[i*3+2] = vz;
+        sys.base[i*3] = color[0]; sys.base[i*3+1] = color[1]; sys.base[i*3+2] = color[2];
+        sys.life[i] = 1; sys.decay[i] = decay;
+    }
+
+    const smoke = makeSystem(9000, 2.2);
+    // Smoke puff (default) or a coloured energy burst
+    function poof(x, y, radius, color = [0.3, 0.3, 0.32], count = 450, speed = 1) {
+        for (let n = 0; n < count; n++) {
+            const [dx, dy, dz] = sphere(1);
+            const r0 = Math.random() * radius * 0.35, sp = radius * (0.02 + Math.random() * 0.05) * speed;
+            emit(smoke, x + dx * r0, y + dy * r0, dz * r0, dx * sp, dy * sp + radius * 0.004, dz * sp, color, 0.02 + Math.random() * 0.015);
+        }
+    }
+
+    const fire = makeSystem(5000, 3.5);
+    function mouthWorld() {
+        let s;
+        if (faceLm) s = toScreen({ x: (faceLm[13].x + faceLm[14].x) / 2, y: (faceLm[13].y + faceLm[14].y) / 2 });
+        else if (personBox) s = toScreen({ x: (personBox.x0 + personBox.x1) / 2, y: personBox.y0 + (personBox.y1 - personBox.y0) * 0.18 });
+        else s = { x: window.innerWidth / 2, y: window.innerHeight * 0.4 };
+        return screenToWorld(s.x, s.y);
+    }
+    function emitFire(now) {
+        if (fireUntil <= now) return;
+        const m = mouthWorld();
+        for (let n = 0; n < 55; n++) {
+            const spread = 0.25 + Math.random() * 0.35;
+            emit(fire, m.x + (Math.random() - 0.5), m.y + (Math.random() - 0.5), 0,
+                (Math.random() - 0.5) * spread, (Math.random() - 0.5) * spread + 0.05, 0.45 + Math.random() * 0.5,
+                [1, 1, 1], 0.02 + Math.random() * 0.015);
+        }
+    }
+
+    function updateSystem(sys, damping, colorFn) {
+        for (let i = 0; i < sys.count; i++) {
+            if (sys.life[i] <= 0) continue;
+            sys.life[i] -= sys.decay[i];
+            for (let a = 0; a < 3; a++) { sys.pos[i*3+a] += sys.vel[i*3+a]; sys.vel[i*3+a] *= damping; }
+            const l = Math.max(0, sys.life[i]);
+            colorFn(sys, i, l);
+            if (sys.life[i] <= 0) sys.pos[i*3] = 9999;
+        }
+        sys.geo.attributes.position.needsUpdate = true;
+        sys.geo.attributes.color.needsUpdate = true;
+    }
+    const smokeColor = (s, i, l) => { s.col[i*3] = s.base[i*3] * l; s.col[i*3+1] = s.base[i*3+1] * l; s.col[i*3+2] = s.base[i*3+2] * l; };
+    const fireColor = (s, i, l) => {  // white-hot -> orange -> dark red
+        s.col[i*3] = (l > 0.6 ? 1.2 : 0.9) * l;
+        s.col[i*3+1] = (l > 0.8 ? 0.8 : l > 0.45 ? 0.3 : 0.06) * l;
+        s.col[i*3+2] = (l > 0.9 ? 0.25 : 0.02) * l;
+    };
+
+    // =====================================================================================
+    // Flash layer: Black Flash lightning and white-outs
+    // =====================================================================================
+    const flashes = [];
+    function updateFlashes(now) {
+        fitLayer(flashCanvas);
+        const g = flashCtx, W = flashCanvas.width, H = flashCanvas.height;
+        g.clearRect(0, 0, W, H);
+        let invert = false;
+        for (let i = flashes.length - 1; i >= 0; i--) {
+            const f = flashes[i], t = (now - f.t0) / f.dur;
+            if (t >= 1) { flashes.splice(i, 1); continue; }
+            if (f.kind === 'white') {
+                g.fillStyle = `rgba(255,245,255,${1 - t})`;
+                g.fillRect(0, 0, W, H);
+            } else if (f.kind === 'black') {
+                if (now - f.t0 < 90) invert = true;  // impact frame
+                const a = 1 - t;
+                const glow = g.createRadialGradient(f.x, f.y, 0, f.x, f.y, H * 0.35);
+                glow.addColorStop(0, `rgba(255,30,30,${0.55 * a})`); glow.addColorStop(1, 'rgba(255,0,0,0)');
+                g.fillStyle = glow; g.fillRect(0, 0, W, H);
+                for (let b = 0; b < 10; b++) {  // jagged bolts, re-randomised each frame so they crackle
+                    const ang = b * 0.628 + f.seed + (Math.random() - 0.5) * 0.3;
+                    const L = H * (0.18 + Math.random() * 0.35) * (1 - t * 0.3);
+                    g.beginPath(); g.moveTo(f.x, f.y);
+                    for (let s = 1; s <= 8; s++) {
+                        const d = L * s / 8, j = (Math.random() - 0.5) * L * 0.16;
+                        g.lineTo(f.x + Math.cos(ang) * d - Math.sin(ang) * j, f.y + Math.sin(ang) * d + Math.cos(ang) * j);
+                    }
+                    // black lightning with a red rim, readable on dark and light backgrounds
+                    g.shadowColor = '#ff1a1a'; g.shadowBlur = 30;
+                    g.strokeStyle = `rgba(255,25,25,${0.9 * a})`; g.lineWidth = 16 * (1 - t) + 5; g.stroke();
+                    g.shadowBlur = 0;
+                    g.strokeStyle = `rgba(0,0,0,${a})`; g.lineWidth = 8 * (1 - t) + 2; g.stroke();
+                }
+            }
+        }
+        const filter = invert ? 'invert(1) contrast(1.4)' : '';
+        if (videoContainer.style.filter !== filter) {
+            videoContainer.style.filter = filter;
+            stageCanvas.style.filter = filter;
+            faceCanvas.style.filter = filter;
+        }
+    }
+
+    // Debug keys: test every technique without hand signs.
+    if (DEBUG) window.addEventListener('keydown', (e) => {
+        const now = performance.now();
+        if (e.key >= '1' && e.key <= '4') activateClones(+e.key);
+        if (e.key === '0') cloneUntil = 0;
+        if (e.key === 'k') toggleKamui(now);
+        if (e.key === 'l') substitute(now);
+        if (e.key === 'b') blackFlash({ x: window.innerWidth / 2, y: window.innerHeight / 2 }, now);
+        if (e.key === 'f') startFire(now);
+        if (e.key === 's') toggleSharingan(now);
+        const force = { v: 'void', h: 'shrine', r: 'rasengan' }[e.key];
+        if (force) debugForce = debugForce === force ? null : force;
+    });
+
+    // =====================================================================================
     // Animation
+    // =====================================================================================
+    let lastFrame = performance.now();
     function animate() {
         requestAnimationFrame(animate);
-        
+        const now = performance.now();
+        const dt = Math.min(0.05, (now - lastFrame) / 1000);
+        lastFrame = now;
+
         if (shakeIntensity > 0) {
             renderer.domElement.style.transform = `translate(${(Math.random()-0.5)*shakeIntensity*40}px, ${(Math.random()-0.5)*shakeIntensity*40}px)`;
         } else {
             renderer.domElement.style.transform = 'translate(0,0)';
+        }
+        if (eventShake > 0.02) {
+            document.body.style.transform = `translate(${(Math.random()-0.5)*eventShake*50}px, ${(Math.random()-0.5)*eventShake*50}px)`;
+            eventShake *= 0.88;
+        } else if (document.body.style.transform) {
+            document.body.style.transform = '';
+            eventShake = 0;
         }
 
         const pos = particles.geometry.attributes.position.array;
@@ -263,21 +1453,31 @@
         particles.geometry.attributes.position.needsUpdate = true;
         particles.geometry.attributes.color.needsUpdate = true;
         particles.geometry.attributes.size.needsUpdate = true;
-        
-        // UPDATED ROTATION LOGIC: Locking rotation for Shrine
+
         if(currentTech === 'red') {
             particles.rotation.z -= 0.1;
         } else if (currentTech === 'purple') {
-            particles.rotation.z += 0.2; 
+            particles.rotation.z += 0.2;
             particles.rotation.y += 0.05;
+        } else if (currentTech === 'rasengan') {
+            particles.rotation.y += 0.35;
+            particles.rotation.x += 0.06;
         } else if (currentTech === 'shrine') {
-            // FORCE UPRIGHT: Reset and freeze all rotations
-            particles.rotation.set(0, 0, 0); 
+            particles.rotation.set(0, 0, 0);  // keep the shrine upright
         } else {
-            // Default Neutral rotation
             particles.rotation.y += 0.005;
         }
 
+        updateFollow(now, dt);
+        updateDuo();
+        updateClones(now);
+        updateCloneFx();
+        updateKamui(now);
+        updateSubst(now);
+        emitFire(now);
+        updateSystem(smoke, 0.93, smokeColor);
+        updateSystem(fire, 0.985, fireColor);
+        updateFlashes(now);
         composer.render();
     }
     animate();
